@@ -20,6 +20,7 @@ static const bool parity_concat_enabled = [] {
 }();
 
 #if defined(GGML_USE_HIP)
+template <int channels>
 static __global__ void __launch_bounds__(CUDA_CONCAT_BLOCK_SIZE)
 concat_transposed_prefix_f32(const uint32_t * history, const uint32_t * qkv, uint32_t * dst, const int tokens) {
     __shared__ uint32_t tile[32][33];
@@ -33,7 +34,7 @@ concat_transposed_prefix_f32(const uint32_t * history, const uint32_t * qkv, uin
     for (int j = 0; j < 32; j += 8) {
         const int token = token_base + threadIdx.y + j;
         if (token < tokens) {
-            tile[threadIdx.y + j][threadIdx.x] = qkv[token * 8192 + channel];
+            tile[threadIdx.y + j][threadIdx.x] = qkv[token * channels + channel];
         }
     }
     __syncthreads();
@@ -63,8 +64,16 @@ static bool try_concat_transposed_prefix(ggml_backend_cuda_context & ctx, ggml_t
     if (tokens < 33 || tokens > max_tokens || history->ne[0] != 3 || dst->ne[0] != tokens + 3) {
         return false;
     }
+    const int64_t channels = qkv->ne[1];
+#if defined(__linux__)
+    if (channels != 8192 && channels != 10240) {
+#else
+    if (channels != 8192) {
+#endif
+        return false;
+    }
     for (const ggml_tensor * t : { history, qkv, output }) {
-        if (t->type != GGML_TYPE_F32 || t->ne[1] != 8192 || t->ne[2] != 1 || t->ne[3] != 1 ||
+        if (t->type != GGML_TYPE_F32 || t->ne[1] != channels || t->ne[2] != 1 || t->ne[3] != 1 ||
                 !t->data || !t->buffer || (uintptr_t) t->data % alignof(uint32_t) != 0 ||
                 ggml_backend_buffer_get_type(t->buffer) != ggml_backend_cuda_buffer_type(ctx.device)) {
             return false;
@@ -72,11 +81,11 @@ static bool try_concat_transposed_prefix(ggml_backend_cuda_context & ctx, ggml_t
     }
     for (const ggml_tensor * t : { history, output }) {
         if (t->nb[0] != sizeof(uint32_t) || t->nb[1] != t->ne[0] * sizeof(uint32_t) ||
-                t->nb[2] != t->nb[1] * 8192 || t->nb[3] != t->nb[2]) {
+                t->nb[2] != t->nb[1] * channels || t->nb[3] != t->nb[2]) {
             return false;
         }
     }
-    if (qkv->nb[0] != 8192 * sizeof(uint32_t) || qkv->nb[1] != sizeof(uint32_t) ||
+    if (qkv->nb[0] != channels * sizeof(uint32_t) || qkv->nb[1] != sizeof(uint32_t) ||
             qkv->nb[2] != tokens * qkv->nb[0] || qkv->nb[3] != qkv->nb[2]) {
         return false;
     }
@@ -89,10 +98,18 @@ static bool try_concat_transposed_prefix(ggml_backend_cuda_context & ctx, ggml_t
         return false;
     }
 
-    const dim3 blocks(8192 / 32, (tokens + 31) / 32, 1);
+    const dim3 blocks(channels / 32, (tokens + 31) / 32, 1);
     const dim3 threads(32, 8, 1);
-    concat_transposed_prefix_f32<<<blocks, threads, 0, ctx.stream()>>>(
-        (const uint32_t *) history->data, (const uint32_t *) qkv->data, (uint32_t *) dst->data, (int) tokens);
+    if (channels == 8192) {
+        concat_transposed_prefix_f32<8192><<<blocks, threads, 0, ctx.stream()>>>(
+            (const uint32_t *) history->data, (const uint32_t *) qkv->data, (uint32_t *) dst->data, (int) tokens);
+    }
+#if defined(__linux__)
+    else {
+        concat_transposed_prefix_f32<10240><<<blocks, threads, 0, ctx.stream()>>>(
+            (const uint32_t *) history->data, (const uint32_t *) qkv->data, (uint32_t *) dst->data, (int) tokens);
+    }
+#endif
     CUDA_CHECK(cudaGetLastError());
     return true;
 }
